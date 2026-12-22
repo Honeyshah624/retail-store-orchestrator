@@ -36,7 +36,8 @@ concurrency:
 jobs:
   orchestrate:
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    # Stage waits add up to more than 3 h; GitHub-hosted jobs allow up to 6 h.
+    timeout-minutes: 360
     environment: ${{ inputs.environment || 'dev' }}
     steps:
       - name: Checkout orchestrator repository
@@ -124,7 +125,7 @@ jobs:
           TARGET_REPOSITORY: ${{ vars.INFRA_REPOSITORY }}
           TARGET_REF: ${{ vars.INFRA_REF }}
           TARGET_ENVIRONMENT: ${{ steps.route.outputs.environment }}
-          REQUEST_ID: ${{ github.run_id }}-infra-create
+          REQUEST_ID: ${{ github.run_id }}-${{ github.run_attempt }}-infra-create
         run: bash scripts/dispatch-and-wait.sh infrastructure-create.yml 7200
 
       - name: Validate ARC application runner
@@ -134,7 +135,7 @@ jobs:
           TARGET_REPOSITORY: ${{ vars.APP_REPOSITORY }}
           TARGET_REF: ${{ vars.APP_REF }}
           TARGET_ENVIRONMENT: ${{ steps.route.outputs.environment }}
-          REQUEST_ID: ${{ github.run_id }}-arc-smoke
+          REQUEST_ID: ${{ github.run_id }}-${{ github.run_attempt }}-arc-smoke
         run: bash scripts/dispatch-and-wait.sh arc-smoke.yml 1800
 
       - name: Test, build, and deploy application
@@ -144,7 +145,7 @@ jobs:
           TARGET_REPOSITORY: ${{ vars.APP_REPOSITORY }}
           TARGET_REF: ${{ vars.APP_REF }}
           TARGET_ENVIRONMENT: ${{ steps.route.outputs.environment }}
-          REQUEST_ID: ${{ github.run_id }}-app-deploy
+          REQUEST_ID: ${{ github.run_id }}-${{ github.run_attempt }}-app-deploy
         run: bash scripts/dispatch-and-wait.sh deploy.yml 10800
 
       - name: Remove application resources
@@ -154,7 +155,7 @@ jobs:
           TARGET_REPOSITORY: ${{ vars.APP_REPOSITORY }}
           TARGET_REF: ${{ vars.APP_REF }}
           TARGET_ENVIRONMENT: ${{ steps.route.outputs.environment }}
-          REQUEST_ID: ${{ github.run_id }}-app-undeploy
+          REQUEST_ID: ${{ github.run_id }}-${{ github.run_attempt }}-app-undeploy
         run: bash scripts/dispatch-and-wait.sh undeploy.yml 3600
 
       - name: Remove ARC and destroy infrastructure
@@ -164,7 +165,7 @@ jobs:
           TARGET_REPOSITORY: ${{ vars.INFRA_REPOSITORY }}
           TARGET_REF: ${{ vars.INFRA_REF }}
           TARGET_ENVIRONMENT: ${{ steps.route.outputs.environment }}
-          REQUEST_ID: ${{ github.run_id }}-infra-destroy
+          REQUEST_ID: ${{ github.run_id }}-${{ github.run_attempt }}-infra-destroy
         run: bash scripts/dispatch-and-wait.sh infrastructure-destroy.yml 7200
 
       - name: Write lifecycle summary

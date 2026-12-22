@@ -35,7 +35,6 @@ Secret:
 Variables:
 
 - `GH_APP_ID`
-- `GH_APP_INSTALLATION_ID`
 - `INFRA_REPOSITORY`
 - `APP_REPOSITORY`
 - `INFRA_REF`

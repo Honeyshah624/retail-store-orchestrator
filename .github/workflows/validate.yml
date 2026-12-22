@@ -1,0 +1,35 @@
+# Purpose: Validate the central orchestration workflows without calling any
+# target repository or modifying AWS.
+name: Validate Orchestrator
+
+on:
+  pull_request:
+    paths: [".github/workflows/**", "scripts/**"]
+  push:
+    branches: [main]
+    paths: [".github/workflows/**", "scripts/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - name: ShellCheck
+        run: shellcheck scripts/*.sh
+      - name: Actionlint
+        uses: raven-actions/actionlint@v2.1.2
+      - name: Static orchestration checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          grep -Fq 'infrastructure-create.yml' .github/workflows/lifecycle.yml
+          grep -Fq 'arc-smoke.yml' .github/workflows/lifecycle.yml
+          grep -Fq 'deploy.yml' .github/workflows/lifecycle.yml
+          grep -Fq 'undeploy.yml' .github/workflows/lifecycle.yml
+          grep -Fq 'infrastructure-destroy.yml' .github/workflows/lifecycle.yml
+          bash -n scripts/*.sh

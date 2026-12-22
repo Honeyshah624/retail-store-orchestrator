@@ -1,0 +1,179 @@
+# Purpose: Centrally schedule and orchestrate infrastructure and application
+# repositories in the required dependency order.
+name: Retail Store Lifecycle
+run-name: Lifecycle ${{ github.event_name == 'workflow_dispatch' && inputs.action || (github.event.schedule == '*/5 8 * * 1-5' && 'create' || 'destroy') }} [${{ github.run_id }}]
+
+on:
+  schedule:
+    # Retry opportunities compensate for delayed/dropped GitHub cron events.
+    # Successful scheduled runs are deduplicated for the current IST day.
+    - cron: "*/5 8 * * 1-5"
+      timezone: Asia/Kolkata
+    - cron: "*/5 21 * * 1-5"
+      timezone: Asia/Kolkata
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Complete environment operation
+        required: true
+        type: choice
+        options: [create, destroy]
+      environment:
+        description: Environment
+        required: true
+        type: choice
+        options: [dev]
+        default: dev
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: retail-store-lifecycle-${{ inputs.environment || 'dev' }}
+  cancel-in-progress: false
+
+jobs:
+  orchestrate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    environment: ${{ inputs.environment || 'dev' }}
+    steps:
+      - name: Checkout orchestrator repository
+        uses: actions/checkout@v6
+
+      - id: route
+        name: Select lifecycle operation
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          MANUAL_ACTION: ${{ inputs.action }}
+          MANUAL_ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+          environment="${MANUAL_ENVIRONMENT:-dev}"
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            operation="$MANUAL_ACTION"
+          else
+            case "$SCHEDULE" in
+              '*/5 8 * * 1-5') operation=create ;;
+              '*/5 21 * * 1-5') operation=destroy ;;
+              *) echo "Unsupported schedule: $SCHEDULE" >&2; exit 1 ;;
+            esac
+          fi
+          echo "operation=$operation" >> "$GITHUB_OUTPUT"
+          echo "environment=$environment" >> "$GITHUB_OUTPUT"
+          echo "Selected operation: $operation ($environment)"
+
+      - id: dedupe
+        name: Skip an already successful scheduled operation
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          OPERATION: ${{ steps.route.outputs.operation }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" != "schedule" ]]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          ist_date="$(TZ=Asia/Kolkata date +%F)"
+          start_utc="$(date -u -d "$ist_date 00:00 Asia/Kolkata" +%Y-%m-%dT%H:%M:%SZ)"
+          runs="$(curl --fail --silent --show-error \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/$REPOSITORY/actions/workflows/lifecycle.yml/runs?event=schedule&status=success&per_page=100")"
+
+          completed_id="$(jq -r \
+            --arg start "$start_utc" \
+            --arg title "Lifecycle $OPERATION [" \
+            --arg current "$CURRENT_RUN_ID" \
+            '.workflow_runs[] |
+             select(.created_at >= $start) |
+             select((.id | tostring) != $current) |
+             select(.display_title | startswith($title)) |
+             .id' <<<"$runs" | head -n 1)"
+
+          if [[ -n "$completed_id" ]]; then
+            echo "Scheduled $OPERATION already succeeded today in run $completed_id."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No successful scheduled $OPERATION found for $ist_date."
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - id: app-token
+        name: Create cross-repository GitHub App token
+        if: steps.dedupe.outputs.skip != 'true'
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.GH_APP_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Create infrastructure and install ARC
+        if: steps.dedupe.outputs.skip != 'true' && steps.route.outputs.operation == 'create'
+        env:
+          GH_APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          TARGET_REPOSITORY: ${{ vars.INFRA_REPOSITORY }}
+          TARGET_REF: ${{ vars.INFRA_REF }}
+          TARGET_ENVIRONMENT: ${{ steps.route.outputs.environment }}
+          REQUEST_ID: ${{ github.run_id }}-infra-create
+        run: bash scripts/dispatch-and-wait.sh infrastructure-create.yml 7200
+
+      - name: Validate ARC application runner
+        if: steps.dedupe.outputs.skip != 'true' && steps.route.outputs.operation == 'create'
+        env:
+          GH_APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          TARGET_REPOSITORY: ${{ vars.APP_REPOSITORY }}
+          TARGET_REF: ${{ vars.APP_REF }}
+          TARGET_ENVIRONMENT: ${{ steps.route.outputs.environment }}
+          REQUEST_ID: ${{ github.run_id }}-arc-smoke
+        run: bash scripts/dispatch-and-wait.sh arc-smoke.yml 1800
+
+      - name: Test, build, and deploy application
+        if: steps.dedupe.outputs.skip != 'true' && steps.route.outputs.operation == 'create'
+        env:
+          GH_APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          TARGET_REPOSITORY: ${{ vars.APP_REPOSITORY }}
+          TARGET_REF: ${{ vars.APP_REF }}
+          TARGET_ENVIRONMENT: ${{ steps.route.outputs.environment }}
+          REQUEST_ID: ${{ github.run_id }}-app-deploy
+        run: bash scripts/dispatch-and-wait.sh deploy.yml 10800
+
+      - name: Remove application resources
+        if: steps.dedupe.outputs.skip != 'true' && steps.route.outputs.operation == 'destroy'
+        env:
+          GH_APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          TARGET_REPOSITORY: ${{ vars.APP_REPOSITORY }}
+          TARGET_REF: ${{ vars.APP_REF }}
+          TARGET_ENVIRONMENT: ${{ steps.route.outputs.environment }}
+          REQUEST_ID: ${{ github.run_id }}-app-undeploy
+        run: bash scripts/dispatch-and-wait.sh undeploy.yml 3600
+
+      - name: Remove ARC and destroy infrastructure
+        if: steps.dedupe.outputs.skip != 'true' && steps.route.outputs.operation == 'destroy'
+        env:
+          GH_APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          TARGET_REPOSITORY: ${{ vars.INFRA_REPOSITORY }}
+          TARGET_REF: ${{ vars.INFRA_REF }}
+          TARGET_ENVIRONMENT: ${{ steps.route.outputs.environment }}
+          REQUEST_ID: ${{ github.run_id }}-infra-destroy
+        run: bash scripts/dispatch-and-wait.sh infrastructure-destroy.yml 7200
+
+      - name: Write lifecycle summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### Retail Store lifecycle"
+            echo "Operation: ${{ steps.route.outputs.operation }}"
+            echo "Environment: ${{ steps.route.outputs.environment }}"
+            echo "Deduplicated: ${{ steps.dedupe.outputs.skip == 'true' }}"
+          } >> "$GITHUB_STEP_SUMMARY"
